@@ -516,7 +516,8 @@ mod tests {
     #[test]
     fn test_from_pretrained_dir_no_tokenizer_files() {
         // A directory that exists but has no tokenizer files should give a clear error
-        let result = TextTokenizer::from_pretrained("/tmp");
+        let dir = tempfile::tempdir().unwrap();
+        let result = TextTokenizer::from_pretrained(dir.path().to_str().unwrap());
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(err.contains("No tokenizer files found"));
