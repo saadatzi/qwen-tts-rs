@@ -18,7 +18,11 @@ use super::config::Qwen3TTSConfig;
 ///
 /// Returns a `[1, 1, seq_len, offset + seq_len]` tensor where position `(i, j)`
 /// is `0.0` if `j <= offset + i` (allowed) and `NEG_INFINITY` (masked).
-pub fn create_causal_mask(seq_len: usize, offset: usize, device: &Device) -> Result<Tensor> {
+pub fn create_causal_mask(
+    seq_len: usize,
+    offset: usize,
+    device: &Device,
+) -> Result<Tensor> {
     let total_len = offset + seq_len;
     let mask: Vec<f32> = (0..seq_len)
         .flat_map(|i| {
@@ -26,7 +30,7 @@ pub fn create_causal_mask(seq_len: usize, offset: usize, device: &Device) -> Res
                 if j <= offset + i {
                     0.0
                 } else {
-                    f32::NEG_INFINITY
+                    -1e30 // Large negative instead of NEG_INFINITY to avoid NaN in BF16/F16
                 }
             })
         })
