@@ -94,7 +94,9 @@ use anyhow::Result;
 use candle_core::{DType, Device, IndexOp, Tensor};
 use serde::Serialize;
 use std::collections::HashMap;
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Instant;
 
 use models::codec::{Decoder12Hz, Encoder12Hz};
@@ -173,6 +175,535 @@ pub struct Qwen3TTS {
 }
 
 impl Qwen3TTS {
+    /// Get the talker model.
+    pub fn talker(&self) -> &TalkerModel {
+        &self.talker
+    }
+
+    /// Get the code predictor.
+    pub fn code_predictor(&self) -> &CodePredictor {
+        &self.code_predictor
+    }
+
+    /// Get the decoder.
+    pub fn decoder(&self) -> &Decoder12Hz {
+        &self.decoder
+    }
+
+    /// Get the text tokenizer.
+    pub fn text_tokenizer(&self) -> &tokenizer::TextTokenizer {
+        &self.text_tokenizer
+    }
+
+    /// Get the speaker encoder (if present).
+    pub fn speaker_encoder(&self) -> Option<&SpeakerEncoder> {
+        self.speaker_encoder.as_ref()
+    }
+
+    /// Get the speech encoder (if present).
+    pub fn speech_encoder(&self) -> Option<&Encoder12Hz> {
+        self.speech_encoder.as_ref()
+    }
+}
+
+/// Sharding options for hybrid CPU/GPU inference.
+#[derive(Debug, Clone, Default)]
+pub struct ShardingOptions {
+    /// Percentage of VRAM to fill before spilling to CPU (default 0.9 = 90%)
+    pub vram_usage_target: Option<f64>,
+    /// Explicit number of prefix layers to place on GPU
+    pub gpu_layer_count: Option<usize>,
+    /// Available VRAM budget in bytes (if None, auto-detected via nvidia-smi/CUDA)
+    pub gpu_bytes: Option<usize>,
+    /// Maximum sequence length for KV cache budgeting (default 2048)
+    pub max_seq: Option<usize>,
+}
+
+const GPU_RUNTIME_RESERVE_BYTES: usize = 1024 * 1024 * 1024;
+const HOST_CUDA_LOAD_HEADROOM_BYTES: usize = 512 * 1024 * 1024;
+const HOST_CPU_LOAD_HEADROOM_BYTES: usize = 1024 * 1024 * 1024;
+
+impl Qwen3TTS {
+    /// Probe available VRAM for the current device.
+    pub fn probe_vram_info() -> Result<Option<(usize, usize)>> {
+        #[cfg(feature = "cuda")]
+        {
+            let output = Command::new("nvidia-smi")
+                .args(["--query-gpu=memory.total,memory.used", "--format=csv,noheader,nounits"])
+                .output();
+
+            match output {
+                Ok(out) if out.status.success() => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    if let Some(line) = stdout.lines().next() {
+                        let parts: Vec<&str> = line.split(',').collect();
+                        if parts.len() == 2 {
+                            let total = parts[0].trim().parse::<usize>().unwrap_or(0);
+                            let used = parts[1].trim().parse::<usize>().unwrap_or(0);
+                            if total > 0 {
+                                return Ok(Some((
+                                    total * 1024 * 1024,
+                                    total.saturating_sub(used) * 1024 * 1024,
+                                )));
+                            }
+                        }
+                    }
+                }
+                Ok(out) => {
+                    tracing::warn!(
+                        "nvidia-smi failed while probing VRAM: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!("Unable to launch nvidia-smi for VRAM probe: {}", err);
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    fn probe_host_ram_info() -> Result<Option<(usize, usize)>> {
+        #[cfg(target_os = "windows")]
+        {
+            let output = Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    "$os = Get-CimInstance Win32_OperatingSystem; Write-Output ($os.TotalVisibleMemorySize.ToString() + ',' + $os.FreePhysicalMemory.ToString())",
+                ])
+                .output();
+
+            return match output {
+                Ok(out) if out.status.success() => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let line = stdout.lines().find(|line| !line.trim().is_empty());
+                    if let Some(line) = line {
+                        let parts: Vec<&str> = line.split(',').collect();
+                        if parts.len() == 2 {
+                            let total_kib = parts[0].trim().parse::<usize>().unwrap_or(0);
+                            let free_kib = parts[1].trim().parse::<usize>().unwrap_or(0);
+                            if total_kib > 0 {
+                                Ok(Some((total_kib * 1024, free_kib * 1024)))
+                            } else {
+                                Ok(None)
+                            }
+                        } else {
+                            Ok(None)
+                        }
+                    } else {
+                        Ok(None)
+                    }
+                }
+                Ok(out) => {
+                    tracing::warn!(
+                        "PowerShell RAM probe failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                    Ok(None)
+                }
+                Err(err) => {
+                    tracing::warn!("Unable to launch PowerShell for RAM probe: {}", err);
+                    Ok(None)
+                }
+            };
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let meminfo = fs::read_to_string("/proc/meminfo")?;
+            let mut total_kib = None;
+            let mut available_kib = None;
+
+            for line in meminfo.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    total_kib = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|value| value.parse::<usize>().ok());
+                } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                    available_kib = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|value| value.parse::<usize>().ok());
+                }
+            }
+
+            return Ok(match (total_kib, available_kib) {
+                (Some(total), Some(available)) => Some((total * 1024, available * 1024)),
+                _ => None,
+            });
+        }
+
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            Ok(None)
+        }
+    }
+
+    fn resolve_decoder_weights_path(model_id: &str) -> Result<PathBuf> {
+        let st_path = Path::new(model_id).join("speech_tokenizer/model.safetensors");
+        if st_path.exists() {
+            return Ok(st_path);
+        }
+
+        if let Some(alt_path) = Path::new(model_id)
+            .parent()
+            .map(|p| p.join("speech_tokenizer/model.safetensors"))
+        {
+            if alt_path.exists() {
+                return Ok(alt_path);
+            }
+        }
+
+        anyhow::bail!("Speech tokenizer weights not found")
+    }
+
+    fn preflight_model_load(model_path: &Path, decoder_path: &Path, device: &Device) -> Result<()> {
+        let Some((_, free_ram)) = Self::probe_host_ram_info()? else {
+            tracing::warn!("Unable to probe host RAM; skipping load-time RAM safety check.");
+            return Ok(());
+        };
+
+        let raw_weight_bytes = fs::metadata(model_path)?.len() as usize
+            + fs::metadata(decoder_path)?.len() as usize;
+        let expansion_bytes = if device.is_cuda() {
+            raw_weight_bytes / 2
+        } else {
+            raw_weight_bytes
+        };
+        let safety_bytes = if device.is_cuda() {
+            HOST_CUDA_LOAD_HEADROOM_BYTES
+        } else {
+            HOST_CPU_LOAD_HEADROOM_BYTES
+        };
+        let required_bytes = raw_weight_bytes
+            .saturating_add(expansion_bytes)
+            .saturating_add(safety_bytes);
+
+        if free_ram < required_bytes {
+            anyhow::bail!(
+                "Insufficient free system RAM to load the model safely: need about {} MiB free, found {} MiB free. Refusing to continue to avoid freezing the machine.",
+                required_bytes / 1024 / 1024,
+                free_ram / 1024 / 1024,
+            );
+        }
+
+        Ok(())
+    }
+
+    fn dtype_size(dtype: DType) -> usize {
+        match dtype {
+            DType::BF16 | DType::F16 => 2,
+            DType::F32 | DType::I32 | DType::U32 => 4,
+            DType::I64 => 8,
+            DType::U8 => 1,
+            _ => 4,
+        }
+    }
+
+    fn estimate_weight_prefix_bytes(
+        weights: &HashMap<String, Tensor>,
+        prefixes: &[&str],
+        target_dtype: DType,
+    ) -> usize {
+        let bytes_per_value = Self::dtype_size(target_dtype);
+        weights
+            .iter()
+            .filter(|(name, _)| prefixes.iter().any(|prefix| name.starts_with(prefix)))
+            .map(|(_, tensor)| {
+                tensor
+                    .dims()
+                    .iter()
+                    .fold(1usize, |acc, dim| acc.saturating_mul(*dim as usize))
+                    .saturating_mul(bytes_per_value)
+            })
+            .sum()
+    }
+
+    fn gpu_runtime_reserve_bytes() -> usize {
+        GPU_RUNTIME_RESERVE_BYTES
+    }
+}
+
+impl Qwen3TTS {
+    /// Load a model with sharding options.
+    #[cfg(feature = "hub")]
+    pub fn from_pretrained_sharded(
+        model_id: &str, 
+        device: Device, 
+        sharding: ShardingOptions
+    ) -> Result<Self> {
+        tracing::info!("Loading Qwen3-TTS from: {} with sharding", model_id);
+
+        let local_model_path = Path::new(model_id).join("model.safetensors");
+        if local_model_path.exists() {
+            return Self::from_pretrained_with_tokenizer_sharded(model_id, None, device, sharding);
+        }
+        
+        let paths = hub::ModelPaths::download(Some(model_id))?;
+        let text_tokenizer = tokenizer::TextTokenizer::from_file(&paths.tokenizer)?;
+        Self::preflight_model_load(&paths.model_weights, &paths.decoder_weights, &device)?;
+        let model_weights = Self::load_weights(&paths.model_weights, &device)?;
+        let decoder_weights = Self::load_weights(&paths.decoder_weights, &device)?;
+
+        let parsed_config = if paths.config.exists() {
+            Some(ParsedModelConfig::from_file(&paths.config)?)
+        } else {
+            None
+        };
+
+        Self::build_from_components_sharded(
+            &model_weights,
+            &decoder_weights,
+            text_tokenizer,
+            parsed_config.as_ref(),
+            &device,
+            sharding,
+        )
+    }
+
+    /// Load a local model with sharding options and an optional tokenizer override.
+    ///
+    /// `model_id` can be a local model directory. `tokenizer_id` can be a local
+    /// directory, a tokenizer file path, or another model directory.
+    pub fn from_pretrained_with_tokenizer_sharded(
+        model_id: &str,
+        tokenizer_id: Option<&str>,
+        device: Device,
+        sharding: ShardingOptions,
+    ) -> Result<Self> {
+        tracing::info!("Loading Qwen3-TTS from: {} with sharding", model_id);
+        tracing::info!("Compute dtype: {:?}", compute_dtype_for_device(&device));
+
+        let config_path = Path::new(model_id).join("config.json");
+        let parsed_config = if config_path.exists() {
+            match ParsedModelConfig::from_file(&config_path) {
+                Ok(cfg) => {
+                    tracing::info!("Detected model variant: {}", cfg.label());
+                    Some(cfg)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to parse config.json, falling back to weight inspection: {}",
+                        e
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let tok_source = tokenizer_id.unwrap_or(model_id);
+        let text_tokenizer = tokenizer::TextTokenizer::from_pretrained(tok_source)?;
+
+        let model_path = Path::new(model_id).join("model.safetensors");
+        if !model_path.exists() {
+            anyhow::bail!(
+                "Model weights not found at {}. Please download the model first.",
+                model_path.display()
+            );
+        }
+        let st_path = Self::resolve_decoder_weights_path(model_id)?;
+        Self::preflight_model_load(&model_path, &st_path, &device)?;
+        let weights = Self::load_weights(&model_path, &device)?;
+        let st_weights = Self::load_weights(&st_path, &device)?;
+
+        Self::build_from_components_sharded(
+            &weights,
+            &st_weights,
+            text_tokenizer,
+            parsed_config.as_ref(),
+            &device,
+            sharding,
+        )
+    }
+
+    /// Shared builder for sharded inference.
+    fn build_from_components_sharded(
+        model_weights: &HashMap<String, Tensor>,
+        decoder_weights: &HashMap<String, Tensor>,
+        text_tokenizer: tokenizer::TextTokenizer,
+        parsed_config: Option<&ParsedModelConfig>,
+        device: &Device,
+        sharding: ShardingOptions,
+    ) -> Result<Self> {
+        let compute_dtype = compute_dtype_for_device(device);
+
+        // Build TalkerModel
+        let talker_config = if let Some(cfg) = parsed_config {
+            TalkerConfig::from_parsed(cfg)
+        } else {
+            Self::detect_talker_config(model_weights)?
+        };
+
+        let sharding_requested = sharding.gpu_layer_count.is_some()
+            || sharding.gpu_bytes.is_some()
+            || sharding.vram_usage_target.is_some();
+        let actual_free_vram = if device.is_cuda() && sharding_requested {
+            let (_, free) = Self::probe_vram_info()?.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Unable to probe free VRAM for CUDA hybrid mode. Refusing to guess because that can freeze the system."
+                )
+            })?;
+            Some(free)
+        } else {
+            None
+        };
+        let input_stack_size = TalkerModel::estimate_input_stack_bytes(model_weights);
+        let output_stack_size = TalkerModel::estimate_output_stack_bytes(model_weights);
+        let layer_sizes = if device.is_cuda() {
+            Some(TalkerModel::estimate_layer_total_bytes(
+                model_weights,
+                &talker_config,
+                sharding.max_seq.unwrap_or(2048),
+            )?)
+        } else {
+            None
+        };
+        let fixed_gpu_bytes = if device.is_cuda() {
+            Self::estimate_weight_prefix_bytes(
+                model_weights,
+                &["talker.code_predictor."],
+                compute_dtype,
+            )
+            .saturating_add(Self::gpu_runtime_reserve_bytes())
+        } else {
+            0
+        };
+
+        if let Some(free_vram) = actual_free_vram {
+            if free_vram <= fixed_gpu_bytes {
+                anyhow::bail!(
+                    "Insufficient free VRAM for CUDA hybrid mode: need at least {} MiB for the code predictor and CUDA runtime reserve, but only {} MiB is free. Refusing to continue to avoid freezing the machine.",
+                    fixed_gpu_bytes / 1024 / 1024,
+                    free_vram / 1024 / 1024,
+                );
+            }
+        }
+
+        // Determine how many layers go to GPU
+        let gpu_layer_count = if let Some(k) = sharding.gpu_layer_count {
+            if device.is_cuda() {
+                let free_vram = actual_free_vram.unwrap_or(0);
+                let budget_bytes = sharding.gpu_bytes.unwrap_or(free_vram).min(free_vram);
+                let gpu_talker_bytes = if k == 0 {
+                    0
+                } else {
+                    let layer_sizes = layer_sizes.as_ref().expect("layer sizes computed for CUDA");
+                    input_stack_size
+                        .saturating_add(output_stack_size)
+                        .saturating_add(layer_sizes.iter().take(k).sum::<usize>())
+                };
+                let required_gpu_bytes = fixed_gpu_bytes.saturating_add(gpu_talker_bytes);
+                if required_gpu_bytes > budget_bytes {
+                    anyhow::bail!(
+                        "Requested talker GPU placement needs about {} MiB, but only {} MiB of free VRAM is available. Refusing to continue to avoid freezing the machine.",
+                        required_gpu_bytes / 1024 / 1024,
+                        budget_bytes / 1024 / 1024,
+                    );
+                }
+            }
+            k
+        } else if device.is_cuda() {
+            let target = sharding.vram_usage_target.unwrap_or(0.9);
+            let free_vram = actual_free_vram.unwrap_or(0);
+            let budget = sharding.gpu_bytes.unwrap_or(free_vram).min(free_vram);
+            let usable_budget = (budget as f64 * target) as usize;
+
+            if usable_budget <= fixed_gpu_bytes {
+                anyhow::bail!(
+                    "Insufficient free VRAM for CUDA hybrid mode: {} MiB free after applying the target, {} MiB needed for the code predictor and CUDA reserve. Refusing to continue to avoid freezing the machine.",
+                    usable_budget / 1024 / 1024,
+                    fixed_gpu_bytes / 1024 / 1024,
+                );
+            }
+
+            let talker_budget = usable_budget.saturating_sub(fixed_gpu_bytes);
+            let layer_sizes = layer_sizes.as_ref().expect("layer sizes computed for CUDA");
+            let k = TalkerModel::choose_prefix_layers_for_budget(
+                input_stack_size.saturating_add(output_stack_size),
+                layer_sizes,
+                talker_budget,
+            );
+            let talker_used = if k == 0 {
+                0
+            } else {
+                input_stack_size
+                    .saturating_add(output_stack_size)
+                    .saturating_add(layer_sizes[..k].iter().sum::<usize>())
+            };
+            tracing::info!(
+                "Auto-sharding: placing {}/{} prefix layers on GPU (talker {} MB + fixed {} MB reserve within {} MB usable)",
+                k,
+                talker_config.num_hidden_layers,
+                talker_used / 1024 / 1024,
+                fixed_gpu_bytes / 1024 / 1024,
+                usable_budget / 1024 / 1024
+            );
+            k
+        } else {
+            if sharding_requested {
+                tracing::warn!(
+                    "Hybrid talker sharding was requested, but the selected inference device is not CUDA. Keeping all talker layers on CPU."
+                );
+            }
+            0
+        };
+
+        let talker = TalkerModel::from_weights_with_config_sharded(
+            model_weights,
+            talker_config,
+            device,
+            gpu_layer_count,
+        )?;
+
+        // Build CodePredictor
+        let cp_config = if let Some(cfg) = parsed_config {
+            CodePredictorConfig::from_parsed(cfg)
+        } else {
+            let talker_hidden = talker.config().hidden_size;
+            if talker_hidden != 1024 {
+                CodePredictorConfig {
+                    codec_embed_dim: Some(talker_hidden),
+                    ..CodePredictorConfig::default()
+                }
+            } else {
+                CodePredictorConfig::default()
+            }
+        };
+        let cp_weights = Self::filter_weights(model_weights, "talker.code_predictor.");
+        let cp_vb = candle_nn::VarBuilder::from_tensors(cp_weights, compute_dtype, device);
+        let code_predictor = CodePredictor::new(cp_config, cp_vb)?;
+
+        // Decoder (always F32 on CPU)
+        let decoder = Decoder12Hz::from_weights(decoder_weights, Default::default())?;
+
+        // Speaker encoder (always F32, only present in Base models)
+        let se_config = parsed_config.and_then(|c| c.speaker_encoder_config.clone());
+        let speaker_encoder =
+            Self::try_load_speaker_encoder(model_weights, se_config.as_ref(), device)?;
+
+        // Speech encoder for ICL voice cloning
+        let speech_encoder = Self::try_load_speech_encoder(decoder_weights, device)?;
+
+        let model_type = parsed_config.map(|c| c.model_type);
+
+        Ok(Self {
+            talker,
+            code_predictor,
+            decoder,
+            text_tokenizer,
+            speaker_encoder,
+            speech_encoder,
+            model_type,
+            device: device.clone(),
+            compute_dtype,
+        })
+    }
+
     /// Load a model from a HuggingFace model ID or local path.
     ///
     /// Auto-detects the model variant (0.6B/1.7B, Base/CustomVoice/VoiceDesign)
@@ -229,27 +760,10 @@ impl Qwen3TTS {
                 model_path.display()
             );
         }
+        let st_path = Self::resolve_decoder_weights_path(model_id)?;
+        Self::preflight_model_load(&model_path, &st_path, &device)?;
         let weights = Self::load_weights(&model_path, &device)?;
-
-        // Load speech tokenizer for decoder
-        let st_path = Path::new(model_id).join("speech_tokenizer/model.safetensors");
-        let st_weights = if st_path.exists() {
-            Self::load_weights(&st_path, &device)?
-        } else {
-            // Fall back to looking in parent dir
-            let alt_path = Path::new(model_id)
-                .parent()
-                .map(|p| p.join("speech_tokenizer/model.safetensors"));
-            if let Some(p) = alt_path {
-                if p.exists() {
-                    Self::load_weights(&p, &device)?
-                } else {
-                    anyhow::bail!("Speech tokenizer weights not found");
-                }
-            } else {
-                anyhow::bail!("Speech tokenizer weights not found");
-            }
-        };
+        let st_weights = Self::load_weights(&st_path, &device)?;
 
         Self::build_from_components(
             &weights,
@@ -291,6 +805,7 @@ impl Qwen3TTS {
         tracing::info!("Loading Qwen3-TTS from downloaded paths...");
 
         let text_tokenizer = tokenizer::TextTokenizer::from_file(&paths.tokenizer)?;
+        Self::preflight_model_load(&paths.model_weights, &paths.decoder_weights, &device)?;
         let weights = Self::load_weights(&paths.model_weights, &device)?;
         let st_weights = Self::load_weights(&paths.decoder_weights, &device)?;
 
@@ -341,7 +856,7 @@ impl Qwen3TTS {
         let cp_vb = candle_nn::VarBuilder::from_tensors(cp_weights, compute_dtype, device);
         let code_predictor = CodePredictor::new(cp_config, cp_vb)?;
 
-        // Decoder (always F32 — convolutional, no attention)
+        // Decoder (always F32 on CPU — keep it out of the hybrid GPU path)
         let decoder = Decoder12Hz::from_weights(decoder_weights, Default::default())?;
 
         // Speaker encoder (always F32, only present in Base models)
@@ -574,6 +1089,14 @@ impl Qwen3TTS {
         // Deferred to_vec1 at the end eliminates per-frame acoustic code sync.
         let mut gpu_frames: Vec<Tensor> = Vec::new();
 
+        let log_generation_progress = gen_config.max_new_tokens >= 128;
+        if log_generation_progress {
+            tracing::info!(
+                "Beginning autoregressive generation for up to {} frames; progress will be logged every 64 frames",
+                gen_config.max_new_tokens
+            );
+        }
+
         #[cfg(feature = "profiling")]
         let _gen_span = tracing::info_span!("generate_frames").entered();
 
@@ -649,6 +1172,21 @@ impl Qwen3TTS {
             semantic_token = semantic_token_tensor.flatten_all()?.to_vec1::<u32>()?[0];
             Self::update_penalty_mask(&mut penalty_mask, semantic_token, vocab_size)?;
             token_count += 1;
+
+            if log_generation_progress && (frame_idx + 1) % 64 == 0 {
+                tracing::info!(
+                    "Generation progress: {}/{} frames",
+                    frame_idx + 1,
+                    gen_config.max_new_tokens
+                );
+            }
+        }
+
+        if log_generation_progress {
+            tracing::info!(
+                "Generation finished after {} frames",
+                gpu_frames.len()
+            );
         }
 
         // Single GPU→CPU transfer: convert all accumulated GPU frames to FrameCodes
@@ -871,7 +1409,7 @@ impl Qwen3TTS {
 
     /// Convert list of frame codes to tensor [batch, 16, num_frames]
     pub fn codes_to_tensor(&self, codes: &[Vec<u32>]) -> Result<Tensor> {
-        codes_to_tensor(codes, &self.device)
+        codes_to_tensor(codes, self.decoder.device())
     }
 
     /// Decode raw frame codes to audio.
@@ -885,7 +1423,8 @@ impl Qwen3TTS {
 
     /// Decode a codes tensor `[1, 16, T]` to audio.
     fn decode_tensor(&self, codes: &Tensor) -> Result<AudioBuffer> {
-        let waveform = self.decoder.decode(codes)?;
+        let codes = codes.to_device(self.decoder.device())?;
+        let waveform = self.decoder.decode(&codes)?;
         AudioBuffer::from_tensor(waveform, 24000)
     }
 
@@ -1309,10 +1848,11 @@ impl Qwen3TTS {
                 mask_data[eos_id as usize] = 1.0;
                 let eos_mask = Tensor::new(mask_data.as_slice(), logits.device())?
                     .unsqueeze(0)?
-                    .broadcast_as((batch, vocab))?;
-                let neg_inf = Tensor::new(&[f32::NEG_INFINITY], logits.device())?
-                    .broadcast_as((batch, vocab))?;
-                let zeros = Tensor::zeros((batch, vocab), DType::F32, logits.device())?;
+                    .broadcast_as((batch, vocab))?
+                    .to_dtype(logits.dtype())?;
+                let neg_inf_val = f32::NEG_INFINITY;
+                let neg_inf = (Tensor::ones((batch, vocab), logits.dtype(), logits.device())? * neg_inf_val as f64)?;
+                let zeros = Tensor::zeros((batch, vocab), logits.dtype(), logits.device())?;
                 let is_eos = eos_mask.gt(&zeros)?;
                 return Ok(is_eos.where_cond(&neg_inf, &logits)?);
             }
@@ -1391,8 +1931,11 @@ impl Qwen3TTS {
     ///
     /// Tensors are loaded in their native dtype (typically BF16 for Qwen3-TTS).
     /// Each component's VarBuilder handles casting to its target dtype.
-    fn load_weights(path: &Path, device: &Device) -> Result<HashMap<String, Tensor>> {
-        Ok(candle_core::safetensors::load(path, device)?)
+    fn load_weights(path: &Path, _device: &Device) -> Result<HashMap<String, Tensor>> {
+        // Load onto CPU first to allow selective per-layer device placement
+        tracing::info!("Loading tensors onto CPU for flexible placement");
+        let cpu = Device::Cpu;
+        Ok(candle_core::safetensors::load(path, &cpu)?)
     }
 
     /// Filter weights by prefix, removing the prefix from keys.
@@ -1653,8 +2196,7 @@ impl<'a> StreamingSession<'a> {
             if !self.frame_buffer.is_empty() {
                 let codes = self.model.codes_to_tensor(&self.frame_buffer)?;
                 self.frame_buffer.clear();
-                let audio = self.model.decoder.decode(&codes)?;
-                return Ok(Some(AudioBuffer::from_tensor(audio, 24000)?));
+                return Ok(Some(self.model.decode_tensor(&codes)?));
             }
             return Ok(None);
         }
@@ -1754,8 +2296,7 @@ impl<'a> StreamingSession<'a> {
 
         let codes = self.model.codes_to_tensor(&self.frame_buffer)?;
         self.frame_buffer.clear();
-        let audio = self.model.decoder.decode(&codes)?;
-        Ok(Some(AudioBuffer::from_tensor(audio, 24000)?))
+        Ok(Some(self.model.decode_tensor(&codes)?))
     }
 
     /// Returns the total number of frames generated so far.
