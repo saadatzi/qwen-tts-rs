@@ -205,8 +205,8 @@ fn top_k_filter(logits: &Tensor, k: usize) -> Result<Tensor> {
         let (sorted, _) = logits.sort_last_dim(false)?;
         let threshold = sorted.narrow(1, k - 1, 1)?;
         let mask = logits.ge(&threshold.broadcast_as(logits.shape())?)?;
-        let neg_inf =
-            Tensor::new(&[f32::NEG_INFINITY], logits.device())?.broadcast_as(logits.shape())?;
+        let neg_inf_val = f32::NEG_INFINITY;
+        let neg_inf = (Tensor::ones(logits.shape(), logits.dtype(), logits.device())? * neg_inf_val as f64)?;
         Ok(mask.where_cond(logits, &neg_inf)?)
     }
 }
@@ -267,21 +267,19 @@ fn top_p_filter(logits: &Tensor, p: f64) -> Result<Tensor> {
         let cumulative_probs = sorted_probs.cumsum(1)?;
 
         let shifted = cumulative_probs.narrow(1, 0, cumulative_probs.dim(1)? - 1)?;
-        let zeros = Tensor::zeros((logits.dim(0)?, 1), DType::F32, logits.device())?;
+        let zeros = Tensor::zeros((logits.dim(0)?, 1), logits.dtype(), logits.device())?;
         let shifted_cumsum = Tensor::cat(&[&zeros, &shifted], 1)?;
 
-        let threshold_val =
-            Tensor::new(&[p as f32], logits.device())?.broadcast_as(shifted_cumsum.shape())?;
+        let p_f32 = p as f32;
+        let threshold_val = (Tensor::ones(shifted_cumsum.shape(), logits.dtype(), logits.device())? * p_f32 as f64)?;
         let remove_mask = shifted_cumsum.ge(&threshold_val)?;
 
-        let pos_inf =
-            Tensor::new(&[f32::INFINITY], logits.device())?.broadcast_as(sorted_logits.shape())?;
+        let pos_inf = (Tensor::ones(sorted_logits.shape(), logits.dtype(), logits.device())? * f32::INFINITY as f64)?;
         let kept_logits = remove_mask.where_cond(&pos_inf, &sorted_logits)?;
         let min_kept = kept_logits.min(D::Minus1)?.unsqueeze(1)?;
 
         let keep_original = logits.ge(&min_kept.broadcast_as(logits.shape())?)?;
-        let neg_inf =
-            Tensor::new(&[f32::NEG_INFINITY], logits.device())?.broadcast_as(logits.shape())?;
+        let neg_inf = (Tensor::ones(logits.shape(), logits.dtype(), logits.device())? * f32::NEG_INFINITY as f64)?;
         Ok(keep_original.where_cond(logits, &neg_inf)?)
     }
 }
@@ -351,16 +349,17 @@ pub fn apply_repetition_penalty(
     // For positive logits: penalized = logit / penalty, so factor = 1/penalty
     // For negative logits: penalized = logit * penalty, so factor = penalty
     // Non-penalized positions: factor = 1.0
-    let is_positive = logits.gt(&Tensor::zeros(logits.shape(), DType::F32, logits.device())?)?;
-    let pos_factor =
-        Tensor::new(&[1.0 / penalty_f32], logits.device())?.broadcast_as(logits.shape())?;
-    let neg_factor = Tensor::new(&[penalty_f32], logits.device())?.broadcast_as(logits.shape())?;
+    let is_positive = logits.gt(&Tensor::zeros(logits.shape(), logits.dtype(), logits.device())?)?;
+    let pos_multiplier = (1.0 / penalty_f32) as f64;
+    let pos_factor = (Tensor::ones(logits.shape(), logits.dtype(), logits.device())? * pos_multiplier)?;
+    let neg_multiplier = penalty_f32 as f64;
+    let neg_factor = (Tensor::ones(logits.shape(), logits.dtype(), logits.device())? * neg_multiplier)?;
     let penalty_factor = is_positive.where_cond(&pos_factor, &neg_factor)?;
 
     // Where mask is 1.0, apply penalty factor; where 0.0, keep factor as 1.0
-    let ones = Tensor::ones(logits.shape(), DType::F32, logits.device())?;
+    let ones = Tensor::ones(logits.shape(), logits.dtype(), logits.device())?;
     let is_penalized =
-        penalty_mask.gt(&Tensor::zeros(logits.shape(), DType::F32, logits.device())?)?;
+        penalty_mask.to_dtype(logits.dtype())?.gt(&Tensor::zeros(logits.shape(), logits.dtype(), logits.device())?)?;
     let final_factor = is_penalized.where_cond(&penalty_factor, &ones)?;
 
     Ok((logits * final_factor)?)
@@ -385,15 +384,15 @@ pub fn apply_repetition_penalty_with_mask(
 
     let penalty_mask = penalty_mask.broadcast_as(logits.shape())?;
 
-    let is_positive = logits.gt(&Tensor::zeros(logits.shape(), DType::F32, logits.device())?)?;
+    let is_positive = logits.gt(&Tensor::zeros(logits.shape(), logits.dtype(), logits.device())?)?;
     let pos_factor =
-        Tensor::new(&[1.0 / penalty_f32], logits.device())?.broadcast_as(logits.shape())?;
-    let neg_factor = Tensor::new(&[penalty_f32], logits.device())?.broadcast_as(logits.shape())?;
+        (Tensor::ones(logits.shape(), logits.dtype(), logits.device())? * (1.0 / penalty_f32) as f64)?;
+    let neg_factor = (Tensor::ones(logits.shape(), logits.dtype(), logits.device())? * penalty_f32 as f64)?;
     let penalty_factor = is_positive.where_cond(&pos_factor, &neg_factor)?;
 
-    let ones = Tensor::ones(logits.shape(), DType::F32, logits.device())?;
+    let ones = Tensor::ones(logits.shape(), logits.dtype(), logits.device())?;
     let is_penalized =
-        penalty_mask.gt(&Tensor::zeros(logits.shape(), DType::F32, logits.device())?)?;
+        penalty_mask.gt(&Tensor::zeros(logits.shape(), penalty_mask.dtype(), logits.device())?)?;
     let final_factor = is_penalized.where_cond(&penalty_factor, &ones)?;
 
     Ok((logits * final_factor)?)
