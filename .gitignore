@@ -11,6 +11,9 @@ tools/.venv/
 # Generated audio files
 *.wav
 
+# Generated output directory
+outputs/
+
 # Reference audio for voice cloning example (Qwen3-TTS official test audio)
 !/examples/data/clone_2.wav
 
