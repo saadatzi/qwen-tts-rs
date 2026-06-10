@@ -4,7 +4,7 @@
 //! Uses the Mimi-based architecture with BigVGAN-style upsampling.
 
 use anyhow::Result;
-use candle_core::{DType, IndexOp, Tensor, D};
+use candle_core::{DType, Device, IndexOp, Tensor, D};
 use std::collections::HashMap;
 
 use super::{CausalConv1d, CausalTransConv1d, ConvNeXtBlock, DecoderBlock, SnakeBeta};
@@ -399,6 +399,11 @@ impl Decoder12Hz {
             final_snake,
             final_conv,
         })
+    }
+
+    /// Device that owns the decoder weights.
+    pub fn device(&self) -> &Device {
+        self.first_codebook.device()
     }
 
     /// Decode codec tokens to audio waveform
