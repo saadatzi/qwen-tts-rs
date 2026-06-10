@@ -355,7 +355,31 @@ cargo run --release --features cli --bin generate_audio -- \
   --model-dir path/to/model \
   --text "Hello" \
   --seed 42
+
+# Hybrid talker offload: keep the input stack and largest GPU prefix that fits
+# 90% of currently free VRAM, spill the remaining talker layers to CPU.
+cargo run --release --features cli --bin generate_audio -- \
+    --model-dir path/to/model \
+    --text "Hello world" \
+    --device cuda \
+    --talker-auto
+
+# Hybrid talker offload with an explicit GPU prefix size.
+cargo run --release --features cli --bin generate_audio -- \
+    --model-dir path/to/model \
+    --text "Hello world" \
+    --device cuda \
+    --talker-gpu-layers 12
+
+# Hybrid talker offload with an explicit VRAM budget.
+cargo run --release --features cli --bin generate_audio -- \
+    --model-dir path/to/model \
+    --text "Hello world" \
+    --device cuda \
+    --talker-gpu-bytes 10G
 ```
+
+The hybrid sharding policy always keeps the talker input stack on GPU when any talker layers are offloaded, then chooses the largest contiguous prefix of talker layers that fits the GPU budget. Remaining talker layers stay on CPU.
 
 ### CLI options
 
@@ -371,6 +395,9 @@ cargo run --release --features cli --bin generate_audio -- \
 | `--x-vector-only` | | Speaker embedding only, no ICL (use with `--ref-audio`) |
 | `--output` | | Output WAV file path (overrides default naming) |
 | `--device` | `auto` | Device: `auto`, `cpu`, `cuda`, `cuda:N`, `metal` |
+| `--talker-auto` | | Fill up to 90% of free VRAM with the talker input stack plus the largest contiguous GPU prefix |
+| `--talker-gpu-layers` | | Explicit number of prefix talker layers to place on GPU |
+| `--talker-gpu-bytes` | | Explicit talker VRAM budget such as `8G`, `512M`, or `1200000000` |
 | `--duration` | | Max duration in seconds (overrides --frames) |
 | `--frames` | `2048` | Max frames (~164s); generation stops at EOS |
 | `--temperature` | `0.7` | Sampling temperature |
@@ -382,6 +409,8 @@ cargo run --release --features cli --bin generate_audio -- \
 ## GPU Acceleration
 
 On CUDA devices, the talker and code predictor automatically run in **bf16** for lower memory usage and faster inference. The codec decoder and speaker encoder remain in f32 (convolutional, no attention).
+
+If the full talker does not fit in VRAM, use `--talker-auto`, `--talker-gpu-layers`, or `--talker-gpu-bytes` to offload only a talker prefix to GPU while keeping the remaining talker layers on CPU.
 
 For best performance, build with Flash Attention 2 (requires CUDA toolkit in `PATH`):
 
