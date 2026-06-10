@@ -25,6 +25,7 @@ use std::str::FromStr;
 use super::config::Qwen3TTSConfig;
 use super::kv_cache::{AnyKVCache, KVCache, PreAllocKVCache};
 use super::transformer::{DecoderLayer, MRoPE, RoPEType, RotaryEmbedding};
+use candle_core::DType as CDType;
 
 /// ChatML special token IDs
 pub mod special_tokens {
@@ -336,10 +337,16 @@ pub struct TalkerModel {
     codec_head: Linear,
     /// Rotary position embedding (standard or MRoPE)
     rope: RoPEType,
+    /// Optional RoPE copy on GPU when layers are sharded to GPU
+    rope_gpu: Option<RoPEType>,
     /// Configuration
     config: TalkerConfig,
     /// Device
     device: Device,
+    /// Device for input shard
+    input_device: Device,
+    /// Per-layer device mapping (length == num_hidden_layers)
+    layer_devices: Vec<Device>,
 }
 
 impl TalkerModel {
@@ -421,6 +428,7 @@ impl TalkerModel {
             )?)
         };
 
+        let layer_devices = vec![device.clone(); config.num_hidden_layers];
         Ok(Self {
             text_embedding,
             text_projection,
@@ -431,6 +439,161 @@ impl TalkerModel {
             rope,
             config,
             device: device.clone(),
+            input_device: device.clone(),
+            rope_gpu: None,
+            layer_devices,
+        })
+    }
+
+    /// Sharded constructor: load most weights on CPU, move the first `gpu_layer_count`
+    /// transformer layers to `device` (if it's a CUDA/Metal device). This implements
+    /// the "GPU prefix" policy: Input Stack + Layers [0..k] on GPU, Layers [k..N] +
+    /// Output Stack on CPU.
+    pub fn from_weights_with_config_sharded(
+        weights: &HashMap<String, Tensor>,
+        config: TalkerConfig,
+        device: &Device,
+        gpu_layer_count: usize,
+    ) -> Result<Self> {
+        let gpu_dtype = if device.is_cuda() {
+            DType::BF16
+        } else {
+            DType::F32
+        };
+
+        // Decide which device for the input stack
+        let input_dev = if gpu_layer_count > 0 {
+            device
+        } else {
+            &Device::Cpu
+        };
+        let input_dtype = if input_dev.is_cuda() {
+            gpu_dtype
+        } else {
+            DType::F32
+        };
+
+        let vb_input = VarBuilder::from_tensors(weights.clone(), input_dtype, input_dev);
+        let talker_input = vb_input.pp("talker");
+        let model_input = talker_input.pp("model");
+
+        let layer_config = config.to_layer_config();
+
+        // 1. Core input components
+        let text_embedding = embedding(
+            config.text_vocab_size,
+            config.text_embed_dim,
+            model_input.pp("text_embedding"),
+        )?;
+        let text_projection = TextProjection::new(&config, talker_input.pp("text_projection"))?;
+        let codec_embedding = embedding(
+            config.codec_vocab_size,
+            config.hidden_size,
+            model_input.pp("codec_embedding"),
+        )?;
+
+        // 2. Transformer layers (prefix on GPU, rest on CPU)
+        let mut layers = Vec::with_capacity(config.num_hidden_layers);
+        let mut layer_devices = Vec::with_capacity(config.num_hidden_layers);
+
+        for i in 0..config.num_hidden_layers {
+            let layer_dev = if i < gpu_layer_count {
+                device
+            } else {
+                &Device::Cpu
+            };
+            let layer_dtype = if layer_dev.is_cuda() {
+                gpu_dtype
+            } else {
+                DType::F32
+            };
+
+            let prefix = format!("talker.model.layers.{}.", i);
+            let layer_w = weights
+                .iter()
+                .filter_map(|(k, v)| {
+                    k.strip_prefix(&prefix)
+                        .map(|stripped| (stripped.to_string(), v.clone()))
+                })
+                .collect();
+
+            let vb_layer = VarBuilder::from_tensors(layer_w, layer_dtype, layer_dev);
+            layers.push(DecoderLayer::new(&layer_config, vb_layer)?);
+            layer_devices.push(layer_dev.clone());
+        }
+
+        // 3. Final norm and head on the PRIMARY device (usually GPU if available/requested)
+        let norm_dev = if gpu_layer_count > 0 {
+            device
+        } else {
+            &Device::Cpu
+        };
+        let norm_dtype = if norm_dev.is_cuda() {
+            gpu_dtype
+        } else {
+            DType::F32
+        };
+
+        let vb_norm = VarBuilder::from_tensors(weights.clone(), norm_dtype, norm_dev);
+        let talker_norm = vb_norm.pp("talker");
+        let model_norm = talker_norm.pp("model");
+
+        let norm = rms_norm(config.hidden_size, config.rms_norm_eps, model_norm.pp("norm"))?;
+        let codec_head = linear_no_bias(
+            config.hidden_size,
+            config.codec_vocab_size,
+            talker_norm.pp("codec_head"),
+        )?;
+
+        // 4. RoPE copies
+        let rope = if let Some(mrope_section) = config.mrope_section {
+            RoPEType::Multimodal(MRoPE::new(
+                config.head_dim,
+                config.rope_theta,
+                mrope_section,
+                &Device::Cpu,
+            )?)
+        } else {
+            RoPEType::Standard(RotaryEmbedding::new(
+                config.head_dim,
+                config.max_position_embeddings,
+                config.rope_theta,
+                &Device::Cpu,
+            )?)
+        };
+
+        let mut rope_gpu = None;
+        if gpu_layer_count > 0 && device.is_cuda() {
+            rope_gpu = Some(if let Some(mrope_section) = config.mrope_section {
+                RoPEType::Multimodal(MRoPE::new(
+                    config.head_dim,
+                    config.rope_theta,
+                    mrope_section,
+                    device,
+                )?)
+            } else {
+                RoPEType::Standard(RotaryEmbedding::new(
+                    config.head_dim,
+                    config.max_position_embeddings,
+                    config.rope_theta,
+                    device,
+                )?)
+            });
+        }
+
+        Ok(Self {
+            text_embedding,
+            text_projection,
+            codec_embedding,
+            layers,
+            norm,
+            codec_head,
+            rope,
+            rope_gpu,
+            config,
+            device: norm_dev.clone(), // Model "primary" device for final logic (norm/head)
+            input_device: input_dev.clone(),
+            layer_devices,
         })
     }
 
@@ -470,7 +633,7 @@ impl TalkerModel {
                 CODEC_PAD,
                 CODEC_BOS,
             ],
-            &self.device,
+            &self.input_device,
         )?;
         let codec_embed = self.codec_embedding.forward(&codec_ids)?.unsqueeze(0)?;
 
@@ -528,7 +691,7 @@ impl TalkerModel {
                 language.token_id(),
                 CODEC_THINK_EOS,
             ],
-            &self.device,
+            &self.input_device,
         )?;
         let codec_prefix_embed = self
             .codec_embedding
@@ -537,7 +700,7 @@ impl TalkerModel {
 
         let speaker = speaker_embed.reshape((1, 1, self.config.hidden_size))?;
 
-        let codec_suffix_ids = Tensor::new(&[CODEC_PAD, CODEC_BOS], &self.device)?;
+        let codec_suffix_ids = Tensor::new(&[CODEC_PAD, CODEC_BOS], &self.input_device)?;
         let codec_suffix_embed = self
             .codec_embedding
             .forward(&codec_suffix_ids)?
@@ -606,7 +769,7 @@ impl TalkerModel {
                 CODEC_PAD,
                 CODEC_BOS,
             ],
-            &self.device,
+            &self.input_device,
         )?;
         let codec_embed = self.codec_embedding.forward(&codec_ids)?.unsqueeze(0)?;
 
@@ -664,7 +827,7 @@ impl TalkerModel {
         let n_text = text_embed.dim(1)?;
 
         // --- 2. Codec embeddings: prepend codec_bos, then ref_codec_embeds ---
-        let bos_id = Tensor::new(&[CODEC_BOS], &self.device)?;
+        let bos_id = Tensor::new(&[CODEC_BOS], &self.input_device)?;
         let bos_embed = self.codec_embedding.forward(&bos_id)?.unsqueeze(0)?; // [1, 1, hidden]
         let codec_embed = Tensor::cat(&[&bos_embed, ref_codec_embeds], 1)?; // [1, T_ref+1, hidden]
         let n_codec = codec_embed.dim(1)?;
@@ -674,7 +837,7 @@ impl TalkerModel {
         if non_streaming {
             // --- 3a. Non-streaming: sequential [text+codec_pad, codec+tts_pad] ---
             // Each text position gets codec_pad overlay
-            let codec_pad_id = Tensor::new(&[CODEC_PAD], &self.device)?;
+            let codec_pad_id = Tensor::new(&[CODEC_PAD], &self.input_device)?;
             let codec_pad_embed = self.codec_embedding.forward(&codec_pad_id)?.unsqueeze(0)?;
             let codec_pad_broadcast =
                 codec_pad_embed.broadcast_as((1, n_text, self.config.hidden_size))?;
@@ -723,8 +886,22 @@ impl TalkerModel {
         // no masking needed (causal mask for seq_len=1 is all zeros).
         let mut hidden = input_embed.clone();
         for (i, layer) in self.layers.iter().enumerate() {
-            hidden = layer.forward(&hidden, &self.rope, None, Some(&mut kv_caches[i]), offset)?;
+            let layer_dev = self
+                .layer_devices
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| self.device.clone());
+            hidden = self.move_hidden_to_device(hidden, &layer_dev)?;
+            let rope_ref = if layer_dev.is_cuda() {
+                self.rope_gpu.as_ref().unwrap_or(&self.rope)
+            } else {
+                &self.rope
+            };
+            hidden = layer.forward(&hidden, rope_ref, None, Some(&mut kv_caches[i]), offset)?;
         }
+
+        // Ensure hidden is on the model's primary device for norm/head
+        hidden = self.move_hidden_to_device(hidden, &self.device)?;
 
         // Final norm
         hidden = self.norm.forward(&hidden)?;
@@ -740,7 +917,7 @@ impl TalkerModel {
     /// Returns a `[1, 3, hidden_size]` tensor used at the start of every prefill variant.
     fn build_role_prefix(&self) -> Result<Tensor> {
         use special_tokens::*;
-        let role_prefix_ids = Tensor::new(&[IM_START, ASSISTANT, NEWLINE], &self.device)?;
+        let role_prefix_ids = Tensor::new(&[IM_START, ASSISTANT, NEWLINE], &self.input_device)?;
         let role_prefix_embed = self.text_embedding.forward(&role_prefix_ids)?;
         let role_prefix_embed = role_prefix_embed.unsqueeze(0)?;
         self.text_projection.forward(&role_prefix_embed)
@@ -752,11 +929,11 @@ impl TalkerModel {
     /// `[tts_pad × pad_count, tts_bos × 1]`.
     fn build_tts_pad_bos(&self, pad_count: usize) -> Result<Tensor> {
         use tts_tokens::*;
-        let tts_pad_id = Tensor::new(&[TTS_PAD], &self.device)?;
+        let tts_pad_id = Tensor::new(&[TTS_PAD], &self.input_device)?;
         let tts_pad_embed = self.text_embedding.forward(&tts_pad_id)?.unsqueeze(0)?;
         let tts_pad_proj = self.text_projection.forward(&tts_pad_embed)?;
 
-        let tts_bos_id = Tensor::new(&[TTS_BOS], &self.device)?;
+        let tts_bos_id = Tensor::new(&[TTS_BOS], &self.input_device)?;
         let tts_bos_embed = self.text_embedding.forward(&tts_bos_id)?.unsqueeze(0)?;
         let tts_bos_proj = self.text_projection.forward(&tts_bos_embed)?;
 
@@ -776,7 +953,7 @@ impl TalkerModel {
         if text_tokens.is_empty() {
             return Ok(None);
         }
-        let first_text_id = Tensor::new(&[text_tokens[0]], &self.device)?;
+        let first_text_id = Tensor::new(&[text_tokens[0]], &self.input_device)?;
         let first_text_embed = self.text_embedding.forward(&first_text_id)?.unsqueeze(0)?;
         let first_text_proj = self.text_projection.forward(&first_text_embed)?;
         Ok(Some(first_text_proj.add(codec_bos_embed)?))
@@ -826,11 +1003,32 @@ impl TalkerModel {
         kv_caches: &mut [AnyKVCache],
     ) -> Result<(Tensor, Tensor)> {
         let seq_len = hidden.dim(1)?;
-        let mask = self.create_causal_mask(seq_len, 0)?;
 
         for (i, layer) in self.layers.iter().enumerate() {
-            hidden = layer.forward(&hidden, &self.rope, Some(&mask), Some(&mut kv_caches[i]), 0)?;
+            let layer_dev = self
+                .layer_devices
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| self.device.clone());
+
+            // Ensure hidden on the layer device
+            hidden = self.move_hidden_to_device(hidden, &layer_dev)?;
+
+            // Create causal mask on the same device as the layer
+            let mut mask = super::transformer::create_causal_mask(seq_len, 0, &layer_dev)?;
+            mask = mask.to_dtype(hidden.dtype())?;
+
+            let rope_ref = if layer_dev.is_cuda() {
+                self.rope_gpu.as_ref().unwrap_or(&self.rope)
+            } else {
+                &self.rope
+            };
+
+            hidden = layer.forward(&hidden, rope_ref, Some(&mask), Some(&mut kv_caches[i]), 0)?;
         }
+
+        // Move hidden back to primary device for norm/head
+        hidden = self.move_hidden_to_device(hidden, &self.device)?;
 
         hidden = self.norm.forward(&hidden)?;
 
@@ -844,7 +1042,7 @@ impl TalkerModel {
     ///
     /// Returns a `[1, 1, hidden_size]` tensor.
     fn get_projected_special_embed(&self, token_id: u32) -> Result<Tensor> {
-        let id = Tensor::new(&[token_id], &self.device)?;
+        let id = Tensor::new(&[token_id], &self.input_device)?;
         let embed = self.text_embedding.forward(&id)?.unsqueeze(0)?;
         self.text_projection.forward(&embed)
     }
@@ -873,11 +1071,11 @@ impl TalkerModel {
             return Ok(Tensor::zeros(
                 (1, 0, self.config.hidden_size),
                 dtype,
-                &self.device,
+                &self.input_device,
             )?);
         }
 
-        let ids_tensor = Tensor::new(token_ids, &self.device)?;
+        let ids_tensor = Tensor::new(token_ids, &self.input_device)?;
         let embeds = self.text_embedding.forward(&ids_tensor)?;
         let embeds = embeds.unsqueeze(0)?; // [1, seq_len, text_embed_dim]
         self.text_projection.forward(&embeds)
@@ -887,29 +1085,30 @@ impl TalkerModel {
         super::transformer::create_causal_mask(seq_len, offset, &self.device)
     }
 
-    /// Create new KV caches for generation
+    /// Create new KV caches for generation.
+    ///
+    /// Allocates each layer's cache on its assigned `layer_devices[i]`.
     pub fn new_kv_caches(&self, max_seq: usize) -> Vec<AnyKVCache> {
-        if (self.device.is_cuda() || self.device.is_metal()) && max_seq > 0 {
-            let dtype = self.codec_head.weight().dtype();
-            (0..self.config.num_hidden_layers)
-                .map(|_| {
+        let dtype = self.codec_head.weight().dtype();
+        (0..self.config.num_hidden_layers)
+            .map(|i| {
+                let dev = &self.layer_devices[i];
+                if (dev.is_cuda() || dev.is_metal()) && max_seq > 0 {
                     PreAllocKVCache::new(
                         1, // batch
                         self.config.num_key_value_heads,
                         max_seq,
                         self.config.head_dim,
                         dtype,
-                        &self.device,
+                        dev,
                     )
                     .map(AnyKVCache::PreAlloc)
                     .unwrap_or_else(|_| AnyKVCache::Concat(KVCache::new()))
-                })
-                .collect()
-        } else {
-            (0..self.config.num_hidden_layers)
-                .map(|_| AnyKVCache::Concat(KVCache::new()))
-                .collect()
-        }
+                } else {
+                    AnyKVCache::Concat(KVCache::new())
+                }
+            })
+            .collect()
     }
 
     /// Get codec embedding for a token (used by code predictor)
@@ -954,6 +1153,24 @@ impl TalkerModel {
         Ok(self.codec_head.forward(hidden)?)
     }
 
+    fn device_compute_dtype(&self, device: &Device) -> DType {
+        if device.is_cuda() || device.is_metal() {
+            self.codec_head.weight().dtype()
+        } else {
+            DType::F32
+        }
+    }
+
+    fn move_hidden_to_device(&self, hidden: Tensor, device: &Device) -> Result<Tensor> {
+        let hidden = hidden.to_device(device)?;
+        let target_dtype = self.device_compute_dtype(device);
+        if hidden.dtype() == target_dtype {
+            Ok(hidden)
+        } else {
+            Ok(hidden.to_dtype(target_dtype)?)
+        }
+    }
+
     /// Embed a batch of codec tokens.
     ///
     /// # Arguments
@@ -965,11 +1182,135 @@ impl TalkerModel {
         let embed = self.codec_embedding.forward(token_ids)?; // [T, hidden_size]
         Ok(embed.unsqueeze(0)?) // [1, T, hidden_size]
     }
+
+    /// Estimate byte sizes for each transformer layer and associated KV cache.
+    ///
+    /// Returns a `Vec<usize>` where element i is (param_bytes + kv_cache_bytes).
+    pub fn estimate_layer_total_bytes(
+        weights: &std::collections::HashMap<String, Tensor>,
+        config: &TalkerConfig,
+        max_seq: usize,
+    ) -> Result<Vec<usize>> {
+        fn dtype_size(dt: CDType) -> usize {
+            match dt {
+                CDType::BF16 | CDType::F16 => 2,
+                CDType::F32 | CDType::I32 | CDType::U32 => 4,
+                CDType::I64 => 8,
+                CDType::U8 => 1,
+                _ => 4,
+            }
+        }
+
+        let mut sizes = vec![0usize; config.num_hidden_layers];
+        for (k, t) in weights.iter() {
+            for i in 0..config.num_hidden_layers {
+                let prefix = format!("talker.model.layers.{}.", i);
+                if k.starts_with(&prefix) {
+                    let mut nelems: usize = 1;
+                    for d in t.dims() {
+                        nelems = nelems.saturating_mul((*d) as usize);
+                    }
+                    let b = nelems.saturating_mul(dtype_size(t.dtype()));
+                    sizes[i] = sizes[i].saturating_add(b);
+                    break;
+                }
+            }
+        }
+
+        // Add pre-allocated KV cache footprint (2 * batch * heads * max_seq * dim * dtype_size)
+        // Typically BF16 = 2 bytes.
+        let kv_bytes = 2 * 1 * config.num_key_value_heads * max_seq * config.head_dim * 2;
+        for i in 0..config.num_hidden_layers {
+            sizes[i] = sizes[i].saturating_add(kv_bytes);
+        }
+
+        Ok(sizes)
+    }
+
+    /// Estimate total bytes for the talker input stack (embeddings + projection).
+    pub fn estimate_input_stack_bytes(
+        weights: &std::collections::HashMap<String, Tensor>,
+    ) -> usize {
+        let mut total = 0;
+        let prefixes = ["talker.model.text_embedding.", "talker.text_projection.", "talker.model.codec_embedding."];
+        for (k, t) in weights.iter() {
+            if prefixes.iter().any(|p| k.starts_with(p)) {
+                let nelems: usize = t.dims().iter().map(|d| *d as usize).product();
+                total += nelems * 2; // Assume BF16 target
+            }
+        }
+        total
+    }
+
+    /// Estimate total bytes for the talker output stack (final norm + codec head).
+    pub fn estimate_output_stack_bytes(
+        weights: &std::collections::HashMap<String, Tensor>,
+    ) -> usize {
+        let mut total = 0;
+        let prefixes = ["talker.model.norm.", "talker.codec_head."];
+        for (k, t) in weights.iter() {
+            if prefixes.iter().any(|p| k.starts_with(p)) {
+                let nelems: usize = t.dims().iter().map(|d| *d as usize).product();
+                total += nelems * 2; // Assume BF16 target when the output stack is on GPU.
+            }
+        }
+
+        total
+    }
+
+    /// Choose how many prefix layers to place on GPU given a byte budget.
+    ///
+    /// We'll pick the largest contiguous prefix (first k layers) such that:
+    /// (input_stack_size + sum(layers[0..k])) <= budget_bytes.
+    pub fn choose_prefix_layers_for_budget(
+        input_stack_size: usize,
+        layer_sizes: &[usize],
+        budget_bytes: usize,
+    ) -> usize {
+        let mut sum = input_stack_size;
+        let mut k = 0usize;
+        for size in layer_sizes.iter() {
+            if sum.saturating_add(*size) > budget_bytes {
+                break;
+            }
+            sum = sum.saturating_add(*size);
+            k += 1;
+        }
+        k
+    }
+
+    /// Estimate byte sizes for each transformer layer from a weights map.
+    ///
+    /// DEPRECATED: use `estimate_layer_total_bytes` instead.
+    pub fn estimate_layer_weight_bytes(
+        weights: &std::collections::HashMap<String, Tensor>,
+        config: &TalkerConfig,
+    ) -> Result<Vec<usize>> {
+        Self::estimate_layer_total_bytes(weights, config, 0)
+    }
+
+    /// Choose how many tail layers to place on a device given a byte budget.
+    ///
+    /// DEPRECATED: use `choose_prefix_layers_for_budget` instead.
+    pub fn choose_tail_layers_for_budget(layer_sizes: &[usize], budget_bytes: usize) -> usize {
+        let mut sum = 0usize;
+        let mut k = 0usize;
+        for size in layer_sizes.iter().rev() {
+            if sum.saturating_add(*size) > budget_bytes {
+                break;
+            }
+            sum = sum.saturating_add(*size);
+            k += 1;
+        }
+        k
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use candle_core::{DType, Device, Tensor};
+    use std::collections::HashMap;
 
     #[test]
     fn test_talker_config_default() {
@@ -1026,5 +1367,70 @@ mod tests {
         assert_eq!(Speaker::Serena.native_language(), Language::Chinese);
         assert_eq!(Speaker::OnoAnna.native_language(), Language::Japanese);
         assert_eq!(Speaker::Sohee.native_language(), Language::Korean);
+    }
+
+    #[test]
+    fn test_choose_prefix_layers_for_budget_boundaries() {
+        let input_stack_size = 100;
+        let layer_sizes = vec![50, 70, 10];
+
+        assert_eq!(TalkerModel::choose_prefix_layers_for_budget(input_stack_size, &layer_sizes, 99), 0);
+        assert_eq!(TalkerModel::choose_prefix_layers_for_budget(input_stack_size, &layer_sizes, 100), 0);
+        assert_eq!(TalkerModel::choose_prefix_layers_for_budget(input_stack_size, &layer_sizes, 150), 1);
+        assert_eq!(TalkerModel::choose_prefix_layers_for_budget(input_stack_size, &layer_sizes, 219), 1);
+        assert_eq!(TalkerModel::choose_prefix_layers_for_budget(input_stack_size, &layer_sizes, 220), 2);
+        assert_eq!(TalkerModel::choose_prefix_layers_for_budget(input_stack_size, &layer_sizes, 230), 3);
+    }
+
+    #[test]
+    fn test_estimate_input_stack_bytes_counts_expected_prefixes() {
+        let device = Device::Cpu;
+        let mut weights = HashMap::new();
+        weights.insert(
+            "talker.model.text_embedding.weight".to_string(),
+            Tensor::zeros((3, 4), DType::F32, &device).unwrap(),
+        );
+        weights.insert(
+            "talker.text_projection.weight".to_string(),
+            Tensor::zeros((4, 5), DType::F32, &device).unwrap(),
+        );
+        weights.insert(
+            "talker.model.codec_embedding.weight".to_string(),
+            Tensor::zeros((2, 3), DType::F32, &device).unwrap(),
+        );
+        weights.insert(
+            "talker.model.layers.0.self_attn.q_proj.weight".to_string(),
+            Tensor::zeros((99, 1), DType::F32, &device).unwrap(),
+        );
+
+        assert_eq!(TalkerModel::estimate_input_stack_bytes(&weights), (12 + 20 + 6) * 2);
+    }
+
+    #[test]
+    fn test_estimate_layer_total_bytes_includes_kv_cache() {
+        let device = Device::Cpu;
+        let config = TalkerConfig {
+            num_hidden_layers: 2,
+            num_key_value_heads: 2,
+            head_dim: 4,
+            ..TalkerConfig::default()
+        };
+        let max_seq = 16;
+        let kv_bytes = 2 * config.num_key_value_heads * max_seq * config.head_dim * 2;
+
+        let mut weights = HashMap::new();
+        weights.insert(
+            "talker.model.layers.0.self_attn.q_proj.weight".to_string(),
+            Tensor::zeros((2, 4), DType::F32, &device).unwrap(),
+        );
+        weights.insert(
+            "talker.model.layers.1.mlp.down_proj.weight".to_string(),
+            Tensor::zeros((3, 4), DType::F32, &device).unwrap(),
+        );
+
+        let sizes = TalkerModel::estimate_layer_total_bytes(&weights, &config, max_seq).unwrap();
+        assert_eq!(sizes.len(), 2);
+        assert_eq!(sizes[0], (2 * 4 * 4) + kv_bytes);
+        assert_eq!(sizes[1], (3 * 4 * 4) + kv_bytes);
     }
 }
