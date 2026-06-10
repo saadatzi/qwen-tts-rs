@@ -9,19 +9,18 @@
 
 use anyhow::Result;
 use byteorder::{LittleEndian, WriteBytesExt};
-use candle_core::{DType, Device, IndexOp, Tensor};
+use candle_core::{IndexOp, Tensor};
 use clap::Parser;
 use indicatif::{ProgressBar, ProgressStyle};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use models::talker::{Language, Speaker, TalkerConfig};
+use models::talker::{Language, Speaker};
 use qwen3_tts::{
-    device_info, generation, models, parse_device, tokenizer, AudioBuffer, ModelType,
-    ParsedModelConfig, Qwen3TTS, SynthesisOptions,
+    device_info, generation, models, parse_device, AudioBuffer,
+    SynthesisOptions,
 };
 
 /// Generate reference audio with deterministic seed for comparison
@@ -117,6 +116,18 @@ struct Args {
     /// Device for inference (auto, cpu, cuda, cuda:N, metal)
     #[arg(long, default_value = "auto")]
     device: String,
+
+    /// Automatically select number of talker layers to place on GPU (heuristic)
+    #[arg(long)]
+    talker_auto: bool,
+
+    /// Explicit number of prefix talker layers to move to GPU (overrides --talker-auto)
+    #[arg(long)]
+    talker_gpu_layers: Option<usize>,
+
+    /// Target GPU budget for talker layers (supports suffix K/M/G, e.g. 8G)
+    #[arg(long)]
+    talker_gpu_bytes: Option<String>,
 }
 
 /// Metadata for generated audio
@@ -134,16 +145,6 @@ struct GenerationMetadata {
     sample_rate: u32,
 }
 
-/// Calculate max frames from --duration or --frames.
-fn max_frames_from_args(args: &Args) -> usize {
-    if let Some(duration) = args.duration {
-        (duration * 12.5) as usize
-    } else {
-        args.frames
-    }
-}
-
-/// Resolve output WAV path from --output or default naming in --output-dir.
 fn resolve_output_path(args: &Args, max_frames: usize) -> Result<std::path::PathBuf> {
     let path = if let Some(ref out) = args.output {
         std::path::PathBuf::from(out)
@@ -156,6 +157,35 @@ fn resolve_output_path(args: &Args, max_frames: usize) -> Result<std::path::Path
         fs::create_dir_all(parent)?;
     }
     Ok(path)
+}
+
+/// Parse a human-friendly byte string like "8G", "512M", "1200".
+fn parse_byte_string(s: &str) -> Option<usize> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let last = s.chars().last().unwrap();
+    let (num_str, multiplier) = match last {
+        'k' | 'K' => (&s[..s.len() - 1], 1024usize),
+        'm' | 'M' => (&s[..s.len() - 1], 1024usize * 1024),
+        'g' | 'G' => (&s[..s.len() - 1], 1024usize * 1024 * 1024),
+        c if c.is_ascii_digit() => (s, 1usize),
+        _ => return None,
+    };
+    match num_str.parse::<f64>() {
+        Ok(n) => Some((n * multiplier as f64) as usize),
+        Err(_) => None,
+    }
+}
+
+/// Calculate max frames from --duration or --frames.
+fn max_frames_from_args(args: &Args) -> usize {
+    if let Some(duration) = args.duration {
+        (duration * 12.5) as usize
+    } else {
+        args.frames
+    }
 }
 
 /// Validate CLI arg combinations and bail early on contradictory flags.
@@ -210,6 +240,60 @@ fn validate_args(args: &Args) -> Result<()> {
     Ok(())
 }
 
+/// Load the model with appropriate sharding options.
+fn load_model(args: &Args, device: candle_core::Device) -> Result<qwen3_tts::Qwen3TTS> {
+    use qwen3_tts::{ShardingOptions, Qwen3TTS};
+
+    let mut sharding = ShardingOptions::default();
+    let mut use_sharding = false;
+
+    if args.talker_auto || args.talker_gpu_layers.is_some() || args.talker_gpu_bytes.is_some() {
+        use_sharding = true;
+        sharding.gpu_layer_count = args.talker_gpu_layers;
+        sharding.max_seq = Some(max_frames_from_args(args));
+
+        if let Some(ref bytes_str) = args.talker_gpu_bytes {
+            sharding.gpu_bytes = parse_byte_string(bytes_str);
+        } else if args.talker_auto {
+            sharding.vram_usage_target = Some(0.9);
+
+            if device.is_cuda() {
+                let (total, free) = Qwen3TTS::probe_vram_info()?.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Unable to probe free VRAM for --talker-auto. Refusing to guess because that can freeze the system. Use --talker-gpu-bytes with a known-safe value or run on CPU."
+                    )
+                })?;
+                tracing::info!(
+                    "Detected VRAM: {} MB free / {} MB total; targeting 90% of free VRAM for talker prefix placement",
+                    free / 1024 / 1024,
+                    total / 1024 / 1024
+                );
+            } else {
+                tracing::warn!(
+                    "--talker-auto requested, but inference device is {}. Talker layers can only be placed on GPU when running a CUDA build on a CUDA device.",
+                    device_info(&device)
+                );
+            }
+        } else if !device.is_cuda() {
+            tracing::warn!(
+                "Talker GPU sharding was requested, but inference device is {}. All talker layers will remain on CPU.",
+                device_info(&device)
+            );
+        }
+    }
+
+    if use_sharding {
+        Qwen3TTS::from_pretrained_with_tokenizer_sharded(
+            &args.model_dir,
+            args.tokenizer_dir.as_deref(),
+            device,
+            sharding,
+        )
+    } else {
+        Qwen3TTS::from_pretrained_with_tokenizer(&args.model_dir, args.tokenizer_dir.as_deref(), device)
+    }
+}
+
 /// Voice cloning path: uses the high-level Qwen3TTS API when --ref-audio is provided.
 fn run_voice_clone(args: &Args) -> Result<()> {
     let ref_audio_path = args.ref_audio.as_ref().expect("--ref-audio required");
@@ -227,11 +311,7 @@ fn run_voice_clone(args: &Args) -> Result<()> {
 
     let device = parse_device(&args.device)?;
     println!("Device: {}", device_info(&device));
-    let model = Qwen3TTS::from_pretrained_with_tokenizer(
-        &args.model_dir,
-        args.tokenizer_dir.as_deref(),
-        device,
-    )?;
+    let model = load_model(args, device.clone())?;
 
     // Load reference audio
     let ref_audio = AudioBuffer::load(ref_audio_path)?;
@@ -273,6 +353,11 @@ fn run_voice_clone(args: &Args) -> Result<()> {
     };
 
     println!("Generating up to {} frames...", max_frames);
+    if max_frames >= 128 {
+        println!(
+            "Long voice-clone runs can be quiet for a while; progress is now logged every 64 frames."
+        );
+    }
     let (audio, codes) =
         model.synthesize_voice_clone_debug(&args.text, &prompt, language, Some(options))?;
     println!(
@@ -312,11 +397,7 @@ fn run_voice_design(args: &Args) -> Result<()> {
 
     let device = parse_device(&args.device)?;
     println!("Device: {}", device_info(&device));
-    let model = Qwen3TTS::from_pretrained_with_tokenizer(
-        &args.model_dir,
-        args.tokenizer_dir.as_deref(),
-        device,
-    )?;
+    let model = load_model(args, device.clone())?;
 
     if !model.supports_voice_design() {
         eprintln!(
@@ -362,6 +443,7 @@ fn main() -> Result<()> {
     }
 
     let args = Args::parse();
+
     validate_args(&args)?;
 
     // Voice clone path: when --ref-audio is provided, use the high-level API
@@ -395,122 +477,17 @@ fn main() -> Result<()> {
     let output_dir = Path::new(&args.output_dir);
     fs::create_dir_all(output_dir)?;
 
-    // Load weights
-    println!("\nLoading model weights...");
-    let model_path = Path::new(&args.model_dir).join("model.safetensors");
-    let weights = load_weights(&model_path, &device)?;
-
-    let decoder_path = Path::new(&args.model_dir).join("speech_tokenizer/model.safetensors");
-    let decoder_weights = load_weights(&decoder_path, &device)?;
-
-    // Load tokenizer (defaults to model_dir, which has vocab.json + merges.txt)
-    let tokenizer_dir = args.tokenizer_dir.unwrap_or_else(|| args.model_dir.clone());
-    println!("Loading tokenizer from {}...", tokenizer_dir);
-    let text_tokenizer = tokenizer::TextTokenizer::from_pretrained(&tokenizer_dir)?;
+    // Load model using unified loader with sharding support
+    let model = load_model(&args, device.clone())?;
 
     // Tokenize text
-    let input_ids = text_tokenizer.encode(&args.text)?;
+    let input_ids = model.text_tokenizer().encode(&args.text)?;
     println!("Input IDs: {:?}", input_ids);
-    // Create models — auto-detect from config.json, fall back to --custom-voice flag
-    let config_path = Path::new(&args.model_dir).join("config.json");
-    let parsed_config = if config_path.exists() {
-        match ParsedModelConfig::from_file(&config_path) {
-            Ok(cfg) => {
-                println!("Detected model variant: {}", cfg.label());
-                Some(cfg)
-            }
-            Err(e) => {
-                eprintln!("Warning: failed to parse config.json: {}", e);
-                None
-            }
-        }
-    } else {
-        None
-    };
 
-    // Validate CLI args against detected model variant
-    if let Some(ref cfg) = parsed_config {
-        match cfg.model_type {
-            ModelType::Base => {
-                if args.ref_audio.is_none() {
-                    eprintln!();
-                    eprintln!(
-                        "  WARNING: This is a {} model (trained for voice cloning).",
-                        cfg.label()
-                    );
-                    eprintln!("  Without --ref-audio, the output voice will be unpredictable.");
-                    eprintln!("  Recommended usage:");
-                    eprintln!("    --ref-audio <path.wav>                 (x_vector_only mode)");
-                    eprintln!("    --ref-audio <path.wav> --ref-text ...  (ICL mode)");
-                    eprintln!();
-                }
-            }
-            ModelType::CustomVoice => {
-                if args.ref_audio.is_some() {
-                    eprintln!();
-                    eprintln!(
-                        "  WARNING: This is a {} model (preset speakers only).",
-                        cfg.label()
-                    );
-                    eprintln!("  --ref-audio is ignored — CustomVoice models don't have a speaker encoder.");
-                    eprintln!(
-                        "  Use --speaker <name> instead. Available: ryan, serena, vivian, aiden,"
-                    );
-                    eprintln!("  uncle_fu, ono_anna, sohee, eric, dylan");
-                    eprintln!();
-                }
-            }
-            ModelType::VoiceDesign => {
-                if args.instruct.is_none() {
-                    eprintln!();
-                    eprintln!(
-                        "  WARNING: This is a {} model (text-described voices).",
-                        cfg.label()
-                    );
-                    eprintln!(
-                        "  Without --instruct, falling back to preset speaker prefill — voice will be unpredictable."
-                    );
-                    eprintln!("  Recommended usage:");
-                    eprintln!("    --instruct \"A cheerful young female voice with high pitch\"");
-                    eprintln!();
-                }
-            }
-        }
-    }
-
-    let (talker_config, cp_config) = if let Some(ref cfg) = parsed_config {
-        (
-            TalkerConfig::from_parsed(cfg),
-            models::CodePredictorConfig::from_parsed(cfg),
-        )
-    } else if args.custom_voice {
-        println!("Using CustomVoice config (hidden=2048, MRoPE)");
-        (
-            TalkerConfig::custom_voice(),
-            models::CodePredictorConfig::custom_voice(),
-        )
-    } else {
-        (
-            TalkerConfig::default(),
-            models::CodePredictorConfig::default(),
-        )
-    };
-
-    println!(
-        "Creating TalkerModel (hidden={})...",
-        talker_config.hidden_size
-    );
-    let talker = models::TalkerModel::from_weights_with_config(&weights, talker_config, &device)?;
-
-    println!("Creating CodePredictor...");
-    let cp_weights = filter_weights(&weights, "talker.code_predictor.");
-    let cp_vb = candle_nn::VarBuilder::from_tensors(cp_weights, DType::F32, &device);
-    let code_predictor = models::CodePredictor::new(cp_config, cp_vb)?;
-
-    println!("Creating Decoder12Hz...");
-    let decoder = models::codec::Decoder12Hz::from_weights(&decoder_weights, Default::default())?;
-
-    // Parse speaker and language for CustomVoice prefill
+    // Unpack models for the manual generation loop in main
+    let talker = model.talker();
+    let code_predictor = model.code_predictor();
+    let decoder = model.decoder();
     let speaker: Speaker = args.speaker.parse()?;
     let language: Language = args.language.parse()?;
     println!("\nSpeaker: {:?}, Language: {:?}", speaker, language);
@@ -682,7 +659,7 @@ fn main() -> Result<()> {
     progress.finish_with_message("Done generating codes");
 
     // Convert to tensor [1, 16, num_frames]
-    let codes_tensor = qwen3_tts::codes_to_tensor(&all_codes, &device)?;
+    let codes_tensor = qwen3_tts::codes_to_tensor(&all_codes, decoder.device())?;
     println!("\nCodes tensor shape: {:?}", codes_tensor.shape());
 
     // Save codes as binary
@@ -757,32 +734,6 @@ fn main() -> Result<()> {
     println!("\nGeneration complete!");
 
     Ok(())
-}
-
-/// Load weights from safetensors file
-fn load_weights(path: &Path, device: &Device) -> Result<HashMap<String, Tensor>> {
-    let tensors: HashMap<String, Tensor> = candle_core::safetensors::load(path, device)?;
-    let mut converted = HashMap::with_capacity(tensors.len());
-    for (name, tensor) in tensors {
-        let t = if tensor.dtype() == DType::BF16 {
-            tensor.to_dtype(DType::F32)?
-        } else {
-            tensor
-        };
-        converted.insert(name, t);
-    }
-    Ok(converted)
-}
-
-/// Filter weights by prefix, removing the prefix from keys.
-fn filter_weights(weights: &HashMap<String, Tensor>, prefix: &str) -> HashMap<String, Tensor> {
-    weights
-        .iter()
-        .filter_map(|(k, v)| {
-            k.strip_prefix(prefix)
-                .map(|stripped| (stripped.to_string(), v.clone()))
-        })
-        .collect()
 }
 
 /// Save codes as binary (row-major: frame0_q0, frame0_q1, ..., frame1_q0, ...)
