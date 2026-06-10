@@ -48,8 +48,8 @@ pub fn apply_token_suppression_with_mask(
     suppression: &SuppressionMask,
 ) -> Result<Tensor> {
     let mask = suppression.mask.broadcast_as(logits.shape())?;
-    let neg_inf =
-        Tensor::new(&[f32::NEG_INFINITY], logits.device())?.broadcast_as(logits.shape())?;
+    let neg_inf_val = f32::NEG_INFINITY;
+    let neg_inf = (Tensor::ones(logits.shape(), logits.dtype(), logits.device())? * neg_inf_val as f64)?;
     Ok(mask.where_cond(&neg_inf, logits)?)
 }
 
