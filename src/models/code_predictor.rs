@@ -214,7 +214,10 @@ impl CodePredictor {
 
         // Pre-build the 2×2 causal mask for prefill (talker_hidden + semantic_embed).
         // This never changes, so building it once avoids per-frame allocation.
-        let prefill_mask = super::transformer::create_causal_mask(2, 0, vb.device())?;
+        let mut prefill_mask = super::transformer::create_causal_mask(2, 0, vb.device())?;
+        if vb.dtype() == DType::BF16 {
+            prefill_mask = prefill_mask.to_dtype(DType::BF16)?;
+        }
 
         let device = vb.device().clone();
         let dtype = vb.dtype();
